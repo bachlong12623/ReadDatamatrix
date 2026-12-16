@@ -1,9 +1,8 @@
 import 'multi_decode.dart';
 
-Future<MultiDecodeHit?> decodeImageDataParallel(
+Future<List<MultiDecodeHit>> decodeImageDataParallel(
   Object imageData, {
   bool thorough = false,
-}) async =>
-    null;
+}) async => const [];
 
 Future<void> ensureMultiDecoders() async {}

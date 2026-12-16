@@ -1,10 +1,6 @@
 /// Kết quả quét ảnh tĩnh.
 class ImageDecodeResult {
-  const ImageDecodeResult({
-    required this.text,
-    this.variant,
-    this.engine,
-  });
+  const ImageDecodeResult({required this.text, this.variant, this.engine});
 
   final String text;
   final String? variant;
@@ -16,4 +12,15 @@ class ImageDecodeResult {
     if (variant != null && variant!.isNotEmpty) parts.add(variant!);
     return parts.isEmpty ? text : parts.join(' · ');
   }
+}
+
+/// Giữ lần xuất hiện đầu của mỗi payload. Không gộp hai mã GS1 khác nhau.
+List<ImageDecodeResult> uniqueImageHits(Iterable<ImageDecodeResult> hits) {
+  final seen = <String>{};
+  final out = <ImageDecodeResult>[];
+  for (final hit in hits) {
+    if (hit.text.isEmpty || !seen.add(hit.text)) continue;
+    out.add(hit);
+  }
+  return out;
 }
