@@ -9,10 +9,13 @@ import 'image_decode_result.dart';
 
 Future<List<ImageDecodeResult>?> pickAndDecodeImage({
   void Function()? onBeginDecode,
+  void Function(Uint8List bytes)? onImage,
 }) async {
   final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
   if (picked == null) return null;
   onBeginDecode?.call();
+  final bytes = await picked.readAsBytes();
+  if (bytes.isNotEmpty) onImage?.call(bytes);
   return _decodePath(picked.path);
 }
 

@@ -12,6 +12,7 @@ import 'multi_decode_bridge.dart';
 /// `null` khi người dùng đóng hộp chọn file.
 Future<List<ImageDecodeResult>?> pickAndDecodeImage({
   void Function()? onBeginDecode,
+  void Function(Uint8List bytes)? onImage,
 }) async {
   final input = HTMLInputElement()
     ..type = 'file'
@@ -55,6 +56,7 @@ Future<List<ImageDecodeResult>?> pickAndDecodeImage({
           completer.completeError(error, stack);
         },
         onBeginDecode: onBeginDecode,
+        onImage: onImage,
       ),
     );
   }).toJS;
@@ -79,6 +81,7 @@ Future<void> _handleFilePick(
   required void Function(List<ImageDecodeResult>? value) finish,
   required void Function(Object error, StackTrace stack) fail,
   void Function()? onBeginDecode,
+  void Function(Uint8List bytes)? onImage,
 }) async {
   try {
     final files = input.files;
@@ -92,6 +95,9 @@ Future<void> _handleFilePick(
       return;
     }
     onBeginDecode?.call();
+    final buffer = await file.arrayBuffer().toDart;
+    final bytes = Uint8List.fromList(buffer.toDart.asUint8List());
+    if (bytes.isNotEmpty) onImage?.call(bytes);
     final url = URL.createObjectURL(file);
     try {
       finish(await _decodeImageUrl(url));
