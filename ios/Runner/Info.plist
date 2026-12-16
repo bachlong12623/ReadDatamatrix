@@ -10,6 +10,8 @@
 	<string>DataMatrix Reader</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Ứng dụng cần quyền camera để quét mã Data Matrix.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Ứng dụng cần chọn ảnh để đọc mã Data Matrix trong ảnh.</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>

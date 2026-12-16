@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:js_interop';
-import 'dart:js_interop_unsafe';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:web/web.dart';
@@ -9,7 +9,10 @@ import 'image_decode_result.dart';
 import 'image_preprocess.dart';
 import 'multi_decode_bridge.dart';
 
-Future<ImageDecodeResult?> pickAndDecodeImage() async {
+/// `null` khi người dùng đóng hộp chọn file.
+Future<List<ImageDecodeResult>?> pickAndDecodeImage({
+  void Function()? onBeginDecode,
+}) async {
   final input = HTMLInputElement()
     ..type = 'file'
     ..accept = 'image/*'
@@ -17,105 +20,167 @@ Future<ImageDecodeResult?> pickAndDecodeImage() async {
 
   document.body?.appendChild(input);
 
-  final completer = Completer<ImageDecodeResult?>();
+  final completer = Completer<List<ImageDecodeResult>?>();
+  var picked = false;
+  var cleaned = false;
+  Timer? giveUp;
+
+  late final JSFunction changeFn;
+  late final JSFunction cancelFn;
 
   void cleanup() {
+    if (cleaned) return;
+    cleaned = true;
+    giveUp?.cancel();
+    input.removeEventListener('change', changeFn);
+    input.removeEventListener('cancel', cancelFn);
     input.remove();
   }
 
-  void onChange(Event _) {
-    unawaited(_handleFilePick(input, completer, cleanup));
+  void finish(List<ImageDecodeResult>? value) {
+    if (completer.isCompleted) return;
+    cleanup();
+    completer.complete(value);
   }
 
-  input.onchange = onChange.toJS;
-  input.click();
+  changeFn = ((Event _) {
+    picked = true;
+    unawaited(
+      _handleFilePick(
+        input,
+        finish: finish,
+        fail: (error, stack) {
+          if (completer.isCompleted) return;
+          cleanup();
+          completer.completeError(error, stack);
+        },
+        onBeginDecode: onBeginDecode,
+      ),
+    );
+  }).toJS;
 
-  return completer.future.timeout(
-    const Duration(minutes: 2),
-    onTimeout: () {
-      cleanup();
-      return null;
-    },
-  );
+  cancelFn = ((Event _) {
+    if (!picked) finish(null);
+  }).toJS;
+
+  input.addEventListener('change', changeFn);
+  input.addEventListener('cancel', cancelFn);
+  // Dialog bị bỏ quên — không khóa nút quét vì spinner chỉ bật sau khi có file.
+  giveUp = Timer(const Duration(minutes: 5), () {
+    if (!picked) finish(null);
+  });
+
+  input.click();
+  return completer.future;
 }
 
 Future<void> _handleFilePick(
-  HTMLInputElement input,
-  Completer<ImageDecodeResult?> completer,
-  void Function() cleanup,
-) async {
+  HTMLInputElement input, {
+  required void Function(List<ImageDecodeResult>? value) finish,
+  required void Function(Object error, StackTrace stack) fail,
+  void Function()? onBeginDecode,
+}) async {
   try {
     final files = input.files;
     if (files == null || files.length == 0) {
-      completer.complete(null);
+      finish(null);
       return;
     }
     final file = files.item(0);
     if (file == null) {
-      completer.complete(null);
+      finish(null);
       return;
     }
+    onBeginDecode?.call();
     final url = URL.createObjectURL(file);
     try {
-      final result = await _decodeImageUrl(url);
-      completer.complete(result);
+      finish(await _decodeImageUrl(url));
     } finally {
       URL.revokeObjectURL(url);
     }
   } catch (e, st) {
-    if (!completer.isCompleted) {
-      completer.completeError(e, st);
-    }
-  } finally {
-    cleanup();
+    fail(e, st);
   }
 }
 
-Future<ImageDecodeResult?> _decodeImageUrl(String url) async {
+Future<List<ImageDecodeResult>> decodeImageBytes(
+  Uint8List bytes, {
+  String mime = 'image/png',
+}) async {
+  if (bytes.isEmpty) return const [];
+  final type = mime.isEmpty ? 'image/png' : mime;
+  final blob = Blob(
+    [bytes.toJS].toJS as JSArray<BlobPart>,
+    BlobPropertyBag(type: type),
+  );
+  final url = URL.createObjectURL(blob);
+  try {
+    return await _decodeImageUrl(url);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+Future<List<ImageDecodeResult>> _decodeImageUrl(String url) async {
   final img = HTMLImageElement()
     ..src = url
     ..decoding = 'async';
 
   await _waitImageLoad(img);
 
-  final w = img.naturalWidth;
-  final h = img.naturalHeight;
-  if (w <= 0 || h <= 0) return null;
+  final srcW = img.naturalWidth;
+  final srcH = img.naturalHeight;
+  if (srcW <= 0 || srcH <= 0) return const [];
 
   await ensureMultiDecoders();
 
-  final canvas = HTMLCanvasElement()
-    ..width = w
-    ..height = h;
-  final ctx = canvas.getContext('2d') as CanvasRenderingContext2D?;
-  if (ctx == null) return null;
-
-  ctx.drawImage(img, 0, 0);
-  final full = ctx.getImageData(0, 0, w, h);
-  final quick = await decodeImageDataParallel(full, thorough: true);
-  if (quick != null) {
-    return ImageDecodeResult(
-      text: quick.text,
-      engine: quick.engine,
-      variant: 'full parallel',
-    );
+  var w = srcW;
+  var h = srcH;
+  const maxEdge = 2400;
+  final longEdge = math.max(w, h);
+  if (longEdge > maxEdge) {
+    final scale = maxEdge / longEdge;
+    w = math.max(8, (w * scale).round());
+    h = math.max(8, (h * scale).round());
   }
 
-  for (final v in buildThoroughVariants()) {
-    final imageData = _renderVariant(ctx, canvas, img, w, h, v);
-    if (imageData == null) continue;
+  final source = HTMLCanvasElement()
+    ..width = w
+    ..height = h;
+  final sourceCtx = source.getContext('2d') as CanvasRenderingContext2D?;
+  if (sourceCtx == null) return const [];
+  sourceCtx.drawImage(img, 0, 0, w.toDouble(), h.toDouble());
 
-    final hit = await decodeImageDataParallel(imageData, thorough: false);
-    if (hit != null) {
-      return ImageDecodeResult(
-        text: hit.text,
-        engine: hit.engine,
-        variant: v.name,
+  final hits = <ImageDecodeResult>[];
+
+  void addHits(List<MultiDecodeHit> found, String variant) {
+    for (final hit in found) {
+      hits.add(
+        ImageDecodeResult(text: hit.text, engine: hit.engine, variant: variant),
       );
     }
   }
 
-  return null;
+  final full = sourceCtx.getImageData(0, 0, w, h);
+  addHits(await decodeImageDataParallel(full, thorough: true), 'full');
+  final quick = uniqueImageHits(hits);
+  if (quick.isNotEmpty) return quick;
+
+  final canvas = HTMLCanvasElement();
+  final ctx = canvas.getContext('2d') as CanvasRenderingContext2D?;
+  if (ctx == null) return const [];
+
+  for (final variant in buildThoroughVariants()) {
+    if (variant.niblack && w * h > 800 * 800) continue;
+    final imageData = _renderVariant(ctx, canvas, source, w, h, variant);
+    if (imageData == null) continue;
+    addHits(
+      await decodeImageDataParallel(imageData, thorough: false),
+      variant.name,
+    );
+  }
+
+  return uniqueImageHits(hits);
 }
 
 Future<void> _waitImageLoad(HTMLImageElement img) {
@@ -137,27 +202,29 @@ ImageData _newImageData(int width, int height) => ImageData(width.toJS, height);
 ImageData? _renderVariant(
   CanvasRenderingContext2D ctx,
   HTMLCanvasElement canvas,
-  HTMLImageElement img,
+  CanvasImageSource source,
   int srcW,
   int srcH,
-  PreprocessVariant v,
+  PreprocessVariant variant,
 ) {
-  var cropW = (srcW * v.cropScale).round().clamp(8, srcW);
-  var cropH = (srcH * v.cropScale).round().clamp(8, srcH);
+  var cropW = (srcW * variant.cropScale).round().clamp(8, srcW);
+  var cropH = (srcH * variant.cropScale).round().clamp(8, srcH);
   final sx = ((srcW - cropW) / 2).round();
   final sy = ((srcH - cropH) / 2).round();
 
-  final padX = (cropW * v.quietPad).round();
-  final padY = (cropH * v.quietPad).round();
+  final padX = (cropW * variant.quietPad).round();
+  final padY = (cropH * variant.quietPad).round();
   var outW = cropW + padX * 2;
   var outH = cropH + padY * 2;
 
-  if (v.upscale > 1.01) {
-    outW = (outW * v.upscale).round();
-    outH = (outH * v.upscale).round();
-    cropW = (cropW * v.upscale).round();
-    cropH = (cropH * v.upscale).round();
+  if (variant.upscale > 1.01) {
+    outW = (outW * variant.upscale).round();
+    outH = (outH * variant.upscale).round();
+    cropW = (cropW * variant.upscale).round();
+    cropH = (cropH * variant.upscale).round();
   }
+
+  if (outW > 2800 || outH > 2800) return null;
 
   canvas.width = outW;
   canvas.height = outH;
@@ -165,11 +232,11 @@ ImageData? _renderVariant(
   ctx.fillStyle = '#ffffff'.toJS;
   ctx.fillRect(0, 0, outW.toDouble(), outH.toDouble());
   ctx.drawImage(
-    img,
+    source,
     sx.toDouble(),
     sy.toDouble(),
-    (srcW * v.cropScale).round().toDouble(),
-    (srcH * v.cropScale).round().toDouble(),
+    (srcW * variant.cropScale).round().toDouble(),
+    (srcH * variant.cropScale).round().toDouble(),
     padX.toDouble(),
     padY.toDouble(),
     cropW.toDouble(),
@@ -178,22 +245,22 @@ ImageData? _renderVariant(
 
   var data = ctx.getImageData(0, 0, outW, outH);
 
-  if (v.niblack ||
-      v.contrast != 1.0 ||
-      v.brightness != 0 ||
-      v.sharpen ||
-      v.invert) {
+  if (variant.niblack ||
+      variant.contrast != 1.0 ||
+      variant.brightness != 0 ||
+      variant.sharpen ||
+      variant.invert) {
     final rgba = data.data.toDart;
     final processed = processRgba(
       Uint8List.fromList(rgba),
       outW,
       outH,
-      v,
+      variant,
     );
     final out = _newImageData(outW, outH);
-    final d = out.data.toDart;
-    for (var i = 0; i < processed.length && i < d.length; i++) {
-      d[i] = processed[i];
+    final pixels = out.data.toDart;
+    for (var i = 0; i < processed.length && i < pixels.length; i++) {
+      pixels[i] = processed[i];
     }
     data = out;
   }

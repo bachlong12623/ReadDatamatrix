@@ -11,6 +11,7 @@ import 'app_theme.dart';
 import 'barcode_payload.dart';
 import 'device_profile.dart';
 import 'image_decode.dart';
+import 'image_paste.dart';
 import 'ios_camera_tune.dart';
 import 'scan_export.dart';
 import 'scan_modes.dart';
@@ -58,6 +59,7 @@ class _ScannerPageState extends State<ScannerPage> {
   Size _hitBarcodeSize = Size.zero;
   Size _hitCameraSize = Size.zero;
   Timer? _hitTimer;
+  void Function()? _stopImagePaste;
 
   @override
   void initState() {
@@ -66,6 +68,7 @@ class _ScannerPageState extends State<ScannerPage> {
     _exporter = const ScanExporter();
     _controller = _createController(invertImage: false);
     _controller.addListener(_onControllerState);
+    _stopImagePaste = listenForPastedImages(_onPastedImage);
     unawaited(_initStore());
   }
 
@@ -307,50 +310,90 @@ class _ScannerPageState extends State<ScannerPage> {
 
   Future<void> _pickImageAndDecode() async {
     if (_decodingImage) return;
-    setState(() => _decodingImage = true);
     try {
-      final result = await pickAndDecodeImage();
-      if (!mounted) return;
-      if (result == null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Không đọc được mã trong ảnh — thử chế độ Mạnh hoặc ảnh có viền trắng.'),
-          ),
-        );
-        return;
-      }
-      _acceptDecodedValue(result.text);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            result.label == result.text
-                ? 'Đã đọc từ ảnh.'
-                : 'Đã đọc: ${result.label}',
-          ),
-        ),
+      final results = await pickAndDecodeImage(
+        onBeginDecode: () {
+          if (mounted) setState(() => _decodingImage = true);
+        },
       );
+      if (!mounted || results == null) return;
+      _showImageResults(results);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Lỗi đọc ảnh: $e')),
       );
     } finally {
+      if (mounted && _decodingImage) setState(() => _decodingImage = false);
+    }
+  }
+
+  void _onPastedImage(Uint8List bytes, String mime) {
+    unawaited(_decodePastedImage(bytes, mime));
+  }
+
+  Future<void> _decodePastedImage(Uint8List bytes, String mime) async {
+    if (!mounted || _decodingImage || bytes.isEmpty) return;
+    setState(() => _decodingImage = true);
+    try {
+      final results = await decodeImageBytes(bytes, mime: mime);
+      if (!mounted) return;
+      _showImageResults(results);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Lỗi đọc ảnh dán: $e')),
+      );
+    } finally {
       if (mounted) setState(() => _decodingImage = false);
     }
   }
 
-  void _acceptDecodedValue(String value) {
+  void _showImageResults(List<ImageDecodeResult> results) {
+    if (results.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Không thấy mã Data Matrix trong ảnh — thử ảnh rõ hơn, có viền trắng.',
+          ),
+        ),
+      );
+      return;
+    }
+    _acceptDecodedValues(results.map((hit) => hit.text));
+    final count = results.length;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          count == 1
+              ? 'Đã đọc 1 mã Data Matrix trong ảnh.'
+              : 'Đã đọc $count mã Data Matrix trong ảnh.',
+        ),
+      ),
+    );
+  }
+
+  void _acceptDecodedValues(Iterable<String> values) {
+    final unique = <String>[];
+    final seen = <String>{};
+    for (final value in values) {
+      if (value.isEmpty || !seen.add(value)) continue;
+      unique.add(value);
+    }
+    if (unique.isEmpty) return;
     final now = DateTime.now();
     setState(() {
-      _latestResult = value;
-      _latestAt = now;
-      _lastAccepted = value;
-      _lastAcceptedAt = now;
-      _history.removeWhere((e) => e.text == value);
-      _history.insert(0, ScanRecord(text: value, at: now));
+      for (final value in unique.reversed) {
+        _history.removeWhere((e) => e.text == value);
+        _history.insert(0, ScanRecord(text: value, at: now));
+      }
       if (_history.length > ScanStore.maxRecords) {
         _history.removeRange(ScanStore.maxRecords, _history.length);
       }
+      _latestResult = unique.join('\n');
+      _latestAt = now;
+      _lastAccepted = unique.first;
+      _lastAcceptedAt = now;
     });
     unawaited(_persistHistory());
     HapticFeedback.mediumImpact();
@@ -358,6 +401,7 @@ class _ScannerPageState extends State<ScannerPage> {
 
   @override
   void dispose() {
+    _stopImagePaste?.call();
     _hitTimer?.cancel();
     _syncDebounce?.cancel();
     _controller.removeListener(_onControllerState);
@@ -668,7 +712,9 @@ class _ScannerPageState extends State<ScannerPage> {
             child: Text(
               _invertImage
                   ? 'Đảo màu · mã trắng trên nền đen'
-                  : '${_scanMode.label} · ${_zoom.label} · vuông/chữ nhật/chấm',
+                  : kIsWeb
+                      ? '${_scanMode.label} · ${_zoom.label} · Ctrl+V dán ảnh'
+                      : '${_scanMode.label} · ${_zoom.label} · vuông/chữ nhật/chấm',
               textAlign: TextAlign.center,
               style: GoogleFonts.spaceGrotesk(
                 color: Colors.white.withValues(alpha: 0.9),
@@ -726,7 +772,9 @@ class _ScannerPageState extends State<ScannerPage> {
           )
         : _history.isEmpty
             ? Text(
-                'Quét mã — lịch sử hiện ở đây (kéo để xem thêm).',
+                kIsWeb
+                    ? 'Quét camera, tải ảnh, hoặc Ctrl+V. Lịch sử hiện ở đây.'
+                    : 'Quét camera hoặc chọn ảnh. Lịch sử hiện ở đây.',
                 style: TextStyle(color: colors.muted, fontSize: 13),
               )
             : ListView.separated(
@@ -801,15 +849,13 @@ class _ScannerPageState extends State<ScannerPage> {
             ),
             const SizedBox(height: 2),
             Text(
-              _latestAt == null
-                  ? 'Chưa có mã nào được đọc'
-                  : 'Lúc ${_formatTime(_latestAt!)}',
+              _resultCaption(),
               style: TextStyle(color: colors.muted, fontSize: 12),
             ),
             const SizedBox(height: 8),
             // Mobile: cao cố định — không chiếm chỗ lịch sử.
             if (compact)
-              SizedBox(height: 72, child: resultBox)
+              SizedBox(height: _compactResultHeight, child: resultBox)
             else
               Expanded(child: resultBox),
             const SizedBox(height: 8),
@@ -1002,6 +1048,25 @@ class _ScannerPageState extends State<ScannerPage> {
     final s = time.second.toString().padLeft(2, '0');
     return '$h:$m:$s';
   }
+
+  String _resultCaption() {
+    final text = _latestResult;
+    final at = _latestAt;
+    if (text == null || at == null) {
+      return kIsWeb
+          ? 'Tải ảnh hoặc dán Ctrl+V — đọc mọi mã trong ảnh'
+          : 'Bấm nút ảnh để đọc mọi mã Data Matrix trong ảnh';
+    }
+    final count = '\n'.allMatches(text).length + 1;
+    final time = 'Lúc ${_formatTime(at)}';
+    return count > 1 ? '$count mã · $time' : time;
+  }
+
+  double get _compactResultHeight {
+    final text = _latestResult;
+    if (text == null || !text.contains('\n')) return 72;
+    return 120;
+  }
 }
 
 class _Header extends StatelessWidget {
@@ -1125,7 +1190,7 @@ class _Header extends StatelessWidget {
           icon: Icons.key_rounded,
         ),
         iconBtn(
-          tooltip: 'Quét từ ảnh',
+          tooltip: kIsWeb ? 'Tải ảnh hoặc Ctrl+V' : 'Chọn ảnh để quét Data Matrix',
           onPressed: decodingImage ? null : onPickImage,
           icon: Icons.photo_library_outlined,
           child: decodingImage

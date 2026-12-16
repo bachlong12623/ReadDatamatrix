@@ -63,22 +63,49 @@ async function ensureRxing() {
   return rxingInit;
 }
 
-function pickZxingDataMatrix(results) {
-  if (!results?.length) return null;
+function collectZxingDataMatrix(results, engine) {
+  const hits = [];
+  if (!results?.length) return hits;
   for (const r of results) {
-    if (!r?.isValid) continue;
+    if (!r || r.isValid === false) continue;
     const fmt = String(r.format || '').toLowerCase();
-    if (fmt.includes('datamatrix') || fmt.includes('data_matrix')) {
-      const text = r.text;
-      if (text) return { text, engine: `zxing:${fmt}` };
+    if (fmt && !fmt.includes('datamatrix') && !fmt.includes('data_matrix')) {
+      continue;
     }
+    if (!r.text) continue;
+    hits.push({ text: r.text, engine });
   }
-  return null;
+  return hits;
+}
+
+function uniqueHits(list) {
+  const seen = new Set();
+  const out = [];
+  for (const hit of list) {
+    if (!hit?.text) continue;
+    const text = String(hit.text).replace(/^[\s\uFEFF]+|[\s\uFEFF]+$/g, '');
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    out.push({ text, engine: hit.engine || 'unknown' });
+  }
+  return out;
+}
+
+async function settleFlat(tasks) {
+  const settled = await Promise.allSettled(tasks);
+  const hits = [];
+  for (const s of settled) {
+    if (s.status !== 'fulfilled' || s.value == null) continue;
+    if (Array.isArray(s.value)) hits.push(...s.value);
+    else if (s.value.text) hits.push(s.value);
+  }
+  return hits;
 }
 
 async function decodeZxing(imageData, extra = {}) {
   await ensureZxing();
-  if (!zxingReadNative) return null;
+  if (!zxingReadNative || !imageData) return [];
+  const label = extra.label;
   const opts = {
     formats: ['DataMatrix'],
     tryHarder: true,
@@ -86,10 +113,19 @@ async function decodeZxing(imageData, extra = {}) {
     tryInvert: true,
     tryDenoise: true,
     tryDownscale: true,
-    ...extra,
+    maxNumberOfSymbols: 255,
   };
-  const results = await zxingReadNative(imageData, opts);
-  return pickZxingDataMatrix(results);
+  for (const [key, value] of Object.entries(extra)) {
+    if (key === 'label') continue;
+    opts[key] = value;
+  }
+  const engine = label || (opts.binarizer ? `zxing:${opts.binarizer}` : 'zxing');
+  try {
+    const results = await zxingReadNative(imageData, opts);
+    return collectZxingDataMatrix(results, engine);
+  } catch (_) {
+    return [];
+  }
 }
 
 async function decodeRxing(imageData, label = 'rxing') {
@@ -183,6 +219,47 @@ function niblackThreshold(imageData, window = 15, k = -0.2) {
   return out;
 }
 
+function cropRect(imageData, sx, sy, cw, ch) {
+  const width = imageData.width;
+  const height = imageData.height;
+  sx = Math.max(0, Math.min(width - 1, sx));
+  sy = Math.max(0, Math.min(height - 1, sy));
+  cw = Math.max(32, Math.min(width - sx, cw));
+  ch = Math.max(32, Math.min(height - sy, ch));
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext('2d');
+  const tmp = document.createElement('canvas');
+  tmp.width = width;
+  tmp.height = height;
+  tmp.getContext('2d').putImageData(imageData, 0, 0);
+  ctx.drawImage(tmp, sx, sy, cw, ch, 0, 0, cw, ch);
+  return ctx.getImageData(0, 0, cw, ch);
+}
+
+/** 2×2 có chồng mép — mã nhỏ / nằm góc vẫn được đọc, mã giữa không bị cắt đôi. */
+function gridTiles(imageData) {
+  const { width, height } = imageData;
+  if (Math.max(width, height) < 700) return [];
+  const cols = 2;
+  const rows = 2;
+  const overlap = 0.28;
+  const tw = width / cols;
+  const th = height / rows;
+  const tiles = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const x = Math.max(0, Math.floor(c * tw - tw * overlap));
+      const y = Math.max(0, Math.floor(r * th - th * overlap));
+      const x2 = Math.min(width, Math.ceil((c + 1) * tw + tw * overlap));
+      const y2 = Math.min(height, Math.ceil((r + 1) * th + th * overlap));
+      tiles.push(cropRect(imageData, x, y, x2 - x, y2 - y));
+    }
+  }
+  return tiles;
+}
+
 function centerCrop(imageData, scale) {
   if (scale >= 0.99) return imageData;
   const { width, height } = imageData;
@@ -203,60 +280,62 @@ function centerCrop(imageData, scale) {
 }
 
 /**
- * Decode song song cho ảnh tĩnh (nặng — không dùng trên camera live).
+ * Decode mọi Data Matrix trong ảnh tĩnh.
+ * Trả về mảng {text, engine} (có thể rỗng). Không dùng trên camera live.
  */
 async function decodeParallel(imageData, options = {}) {
   const thorough = options.thorough === true;
-  const tasks = [];
+  const primary = await decodeZxing(imageData, { binarizer: 'LocalAverage' });
 
-  for (const bin of BINARIZERS) {
-    tasks.push(
-      decodeZxing(imageData, { binarizer: bin }).then((r) =>
-        r ? { ...r, engine: `zxing:${bin}` } : Promise.reject(),
-      ),
-    );
+  const extraTasks = [];
+  const bins = thorough ? BINARIZERS : ['GlobalHistogram'];
+  for (const bin of bins) {
+    if (bin === 'LocalAverage') continue;
+    extraTasks.push(decodeZxing(imageData, { binarizer: bin }));
   }
-
-  tasks.push(decodeRxing(imageData, 'rxing'));
-  tasks.push(
-    decodeRxing(niblackThreshold(imageData), 'rxing:niblack').then((r) =>
-      r ? r : Promise.reject(),
-    ),
+  extraTasks.push(
+    decodeZxing(adjustContrast(imageData, 1.5, false), { label: 'zxing:contrast' }),
   );
-  tasks.push(
-    decodeZxing(adjustContrast(imageData, 1.5), { binarizer: 'LocalAverage' }).then(
-      (r) => (r ? { ...r, engine: 'zxing:contrast' } : Promise.reject()),
-    ),
+  extraTasks.push(
+    decodeZxing(adjustContrast(imageData, 1.4, true), { label: 'zxing:invert' }),
   );
-  tasks.push(
-    decodeZxing(adjustContrast(imageData, 1.4, true), {
-      binarizer: 'GlobalHistogram',
-    }).then((r) => (r ? { ...r, engine: 'zxing:invert' } : Promise.reject())),
-  );
+  extraTasks.push(decodeRxing(imageData, 'rxing').then((r) => (r ? [r] : [])));
 
   if (thorough) {
-    for (const scale of [0.72, 0.55, 0.38]) {
-      const cropped = centerCrop(imageData, scale);
-      tasks.push(
-        decodeZxing(cropped, { binarizer: 'LocalAverage' }).then((r) =>
-          r ? { ...r, engine: `zxing:crop${Math.round(scale * 100)}` } : Promise.reject(),
+    const pixels = imageData.width * imageData.height;
+    if (pixels <= 800 * 800) {
+      extraTasks.push(
+        decodeRxing(niblackThreshold(imageData), 'rxing:niblack').then((r) =>
+          r ? [r] : [],
         ),
       );
-      tasks.push(
-        decodeRxing(cropped, `rxing:crop${Math.round(scale * 100)}`).then((r) =>
-          r ? r : Promise.reject(),
-        ),
+    }
+    for (const tile of gridTiles(imageData)) {
+      extraTasks.push(
+        decodeZxing(tile, { binarizer: 'LocalAverage', label: 'zxing:tile' }),
       );
     }
   }
 
-  const settled = await Promise.allSettled(tasks);
-  for (const s of settled) {
-    if (s.status === 'fulfilled' && s.value?.text) {
-      return s.value;
-    }
+  let more = [];
+  if (thorough || primary.length === 0) {
+    more = await settleFlat(extraTasks);
   }
-  return null;
+
+  const hits = uniqueHits([...primary, ...more]);
+  if (hits.length > 0 || !thorough) return hits;
+
+  const last = [];
+  for (const scale of [0.72, 0.5]) {
+    const cropped = centerCrop(imageData, scale);
+    last.push(
+      decodeZxing(cropped, {
+        binarizer: 'LocalAverage',
+        label: `zxing:crop${Math.round(scale * 100)}`,
+      }),
+    );
+  }
+  return uniqueHits([...hits, ...(await settleFlat(last))]);
 }
 
 globalThis.ReadDatamatrixMultiDecoder = {

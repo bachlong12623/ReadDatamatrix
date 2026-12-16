@@ -1,7 +1,7 @@
 import 'dart:typed_data';
 
+import 'package:flutter_test/flutter_test.dart';
 import 'package:read_datamatrix/image_preprocess.dart';
-import 'package:test/test.dart';
 
 void main() {
   test('buildThoroughVariants includes niblack and upscale', () {

@@ -1,5 +1,5 @@
+import 'package:flutter_test/flutter_test.dart';
 import 'package:read_datamatrix/scan_modes.dart';
-import 'package:test/test.dart';
 
 void main() {
   group('ScanMode', () {
