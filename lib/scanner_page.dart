@@ -30,6 +30,7 @@ class ScannerPage extends StatefulWidget {
 class _ScannerPageState extends State<ScannerPage> {
   static const _dedupeWindow = Duration(milliseconds: 800);
   static const _hitHold = Duration(seconds: 2);
+  static const _uploadedPreviewHold = Duration(seconds: 15);
   static const _accentGreen = Color(0xFF2EE6A6);
 
   late final DeviceProfile _profile;
@@ -59,6 +60,8 @@ class _ScannerPageState extends State<ScannerPage> {
   Size _hitBarcodeSize = Size.zero;
   Size _hitCameraSize = Size.zero;
   Timer? _hitTimer;
+  Uint8List? _uploadedPreview;
+  Timer? _uploadedPreviewTimer;
   void Function()? _stopImagePaste;
 
   @override
@@ -315,6 +318,7 @@ class _ScannerPageState extends State<ScannerPage> {
         onBeginDecode: () {
           if (mounted) setState(() => _decodingImage = true);
         },
+        onImage: _holdUploadedPreview,
       );
       if (!mounted || results == null) return;
       _showImageResults(results);
@@ -334,6 +338,7 @@ class _ScannerPageState extends State<ScannerPage> {
 
   Future<void> _decodePastedImage(Uint8List bytes, String mime) async {
     if (!mounted || _decodingImage || bytes.isEmpty) return;
+    _holdUploadedPreview(bytes);
     setState(() => _decodingImage = true);
     try {
       final results = await decodeImageBytes(bytes, mime: mime);
@@ -347,6 +352,16 @@ class _ScannerPageState extends State<ScannerPage> {
     } finally {
       if (mounted) setState(() => _decodingImage = false);
     }
+  }
+
+  void _holdUploadedPreview(Uint8List bytes) {
+    if (!mounted || bytes.isEmpty) return;
+    _uploadedPreviewTimer?.cancel();
+    setState(() => _uploadedPreview = bytes);
+    _uploadedPreviewTimer = Timer(_uploadedPreviewHold, () {
+      if (!mounted) return;
+      setState(() => _uploadedPreview = null);
+    });
   }
 
   void _showImageResults(List<ImageDecodeResult> results) {
@@ -403,6 +418,7 @@ class _ScannerPageState extends State<ScannerPage> {
   void dispose() {
     _stopImagePaste?.call();
     _hitTimer?.cancel();
+    _uploadedPreviewTimer?.cancel();
     _syncDebounce?.cancel();
     _controller.removeListener(_onControllerState);
     _controller.dispose();
@@ -726,6 +742,14 @@ class _ScannerPageState extends State<ScannerPage> {
               ),
             ),
           ),
+          if (_uploadedPreview != null)
+            Positioned.fill(
+              child: Image.memory(
+                _uploadedPreview!,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+              ),
+            ),
         ],
       ),
     );

@@ -12,7 +12,9 @@ export 'image_decode_result.dart';
 /// `null` khi người dùng đóng hộp thoại mà không chọn file.
 Future<List<ImageDecodeResult>?> pickAndDecodeImage({
   void Function()? onBeginDecode,
-}) => impl.pickAndDecodeImage(onBeginDecode: onBeginDecode);
+  void Function(Uint8List bytes)? onImage,
+}) =>
+    impl.pickAndDecodeImage(onBeginDecode: onBeginDecode, onImage: onImage);
 
 /// Đọc mọi Data Matrix trong bytes của một ảnh (dùng cho Ctrl/Cmd+V).
 Future<List<ImageDecodeResult>> decodeImageBytes(
