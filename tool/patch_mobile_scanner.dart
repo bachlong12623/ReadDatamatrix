@@ -5,6 +5,7 @@ import 'dart:io';
 /// - Web: tryInvert + tryDenoise + multi-pass crop/contrast decode
 /// - Android: alternate normal/inverted frames each tick
 /// - Web: playsinline for iOS Safari
+/// - Web: drop `@JS` on extension-type constructors (Dart 3.14 compile error)
 void main() {
   final packageConfig = File('.dart_tool/package_config.json');
   if (!packageConfig.existsSync()) {
@@ -19,6 +20,7 @@ void main() {
   }
 
   var changed = false;
+  changed |= _patchJsConstructorAnnotations(root);
   changed |= _patchWebReaderOptions(root);
   changed |= _patchWebMultiPassDecode(root);
   changed |= _patchWebUserZoomDecode(root);
@@ -46,6 +48,45 @@ Uri? _packageRoot(File packageConfig, String name) {
     }
   }
   return null;
+}
+
+/// Dart 3.14 rejects `@JS` on an extension type constructor. The annotation
+/// was already a no-op; mobile_scanner 7.4.0 still has two of them.
+bool _patchJsConstructorAnnotations(Uri root) {
+  var changed = false;
+
+  changed |= _replaceInPackageFile(
+    root.resolve('lib/src/web/barcode_detector/barcode_detector_js.dart'),
+    """  @JS('BarcodeDetector')
+  external factory NativeBarcodeDetector.withOptions(""",
+    """  external factory NativeBarcodeDetector.withOptions(""",
+    'BarcodeDetector.withOptions @JS',
+  );
+
+  changed |= _replaceInPackageFile(
+    root.resolve('lib/src/web/zxing_wasm/zxing_wasm_result.dart'),
+    """  @JS('ZXingWasmReaderOptions')
+  external factory ZXingWasmReaderOptions.withFormats(""",
+    """  external factory ZXingWasmReaderOptions.withFormats(""",
+    'ZXingWasmReaderOptions.withFormats @JS',
+  );
+
+  return changed;
+}
+
+bool _replaceInPackageFile(
+  Uri uri,
+  String from,
+  String to,
+  String label,
+) {
+  final file = File.fromUri(uri);
+  if (!file.existsSync()) return false;
+  final source = file.readAsStringSync();
+  if (!source.contains(from)) return false;
+  file.writeAsStringSync(source.replaceFirst(from, to));
+  stdout.writeln('✓ Removed $label');
+  return true;
 }
 
 bool _patchWebReaderOptions(Uri root) {
@@ -299,8 +340,8 @@ bool _patchWebMultiPassDecode(Uri root) {
   double _userZoomScale() {
     try {
       final z = globalContext.getProperty('ReadDatamatrixCameraZoom'.toJS);
-      if (z is JSNumber) {
-        return z.toDartDouble.clamp(1.0, 4.0);
+      if (z != null && z.isA<JSNumber>()) {
+        return (z as JSNumber).toDartDouble.clamp(1.0, 4.0);
       }
     } catch (_) {}
     return 1.0;
@@ -393,8 +434,8 @@ bool _patchWebUserZoomDecode(Uri root) {
   double _userZoomScale() {
     try {
       final z = globalContext.getProperty('ReadDatamatrixCameraZoom'.toJS);
-      if (z is JSNumber) {
-        return z.toDartDouble.clamp(1.0, 4.0);
+      if (z != null && z.isA<JSNumber>()) {
+        return (z as JSNumber).toDartDouble.clamp(1.0, 4.0);
       }
     } catch (_) {}
     return 1.0;
